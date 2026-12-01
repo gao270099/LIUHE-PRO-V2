@@ -1,10 +1,9 @@
 import os
 import re
 import json
+import asyncio
 import calendar
 import traceback
-import threading
-import time as pytime
 from datetime import datetime
 import flet as ft
 
@@ -438,20 +437,14 @@ def build_zone_minimap(zone_nums, accent_color):
 
 
 class SmoothMarquee(ft.Container):
-    """线程安全、支持生命周期暂停与手势左右滑动的状态走马灯"""
+    """零后台线程、支持手势左右滑动的状态展示栏（彻底避免跨线程UI刷屏导致的Android闪退）"""
 
-    def __init__(self, text="● 系统就绪", size=11, weight=ft.FontWeight.BOLD, color=ACCENT_GREEN, ui_lock=None):
+    def __init__(self, text="● 系统就绪", size=11, weight=ft.FontWeight.BOLD, color=ACCENT_GREEN):
         super().__init__(clip_behavior=ft.ClipBehavior.HARD_EDGE, height=24, expand=True)
         self._text_val = text
         self._size = size
         self._weight = weight
         self._color = color
-        self._ui_lock = ui_lock or threading.Lock()
-        self._stop_event = threading.Event()
-        self._paused = False
-        self._pos_x = 0.0
-        self._anim = ft.animation.Animation(320, ft.AnimationCurve.LINEAR)
-
         self._txt = ft.Text(
             self._text_val,
             size=self._size,
@@ -459,24 +452,11 @@ class SmoothMarquee(ft.Container):
             color=self._color,
             max_lines=1,
         )
-        self._mover = ft.Container(
-            content=self._txt,
-            offset=ft.transform.Offset(0.0, 0.0),
-            animate_offset=self._anim,
-        )
         self.content = ft.Row(
             scroll=ft.ScrollMode.AUTO,
             vertical_alignment=ft.CrossAxisAlignment.CENTER,
-            controls=[self._mover],
+            controls=[self._txt],
         )
-        self._thread = threading.Thread(target=self._run_loop, daemon=True)
-        self._thread.start()
-
-    def set_paused(self, paused: bool):
-        self._paused = bool(paused)
-
-    def stop(self):
-        self._stop_event.set()
 
     @property
     def value(self):
@@ -486,16 +466,6 @@ class SmoothMarquee(ft.Container):
     def value(self, new_val):
         self._text_val = str(new_val)
         self._txt.value = self._text_val
-        self._pos_x = 0.0
-        self._mover.animate_offset = None
-        self._mover.offset = ft.transform.Offset(0.0, 0.0)
-        if self.page is not None and not self._paused:
-            with self._ui_lock:
-                try:
-                    self._mover.update()
-                except Exception:
-                    pass
-        self._mover.animate_offset = self._anim
 
     @property
     def color(self):
@@ -505,45 +475,6 @@ class SmoothMarquee(ft.Container):
     def color(self, new_color):
         self._color = new_color
         self._txt.color = new_color
-        if self.page is not None and not self._paused:
-            with self._ui_lock:
-                try:
-                    self._txt.update()
-                except Exception:
-                    pass
-
-    def _run_loop(self):
-        pytime.sleep(1.0)
-        while not self._stop_event.is_set():
-            pytime.sleep(0.38)
-            if self._paused or self.page is None:
-                continue
-            if len(self._text_val) > 10:
-                if self._pos_x <= -0.95:
-                    self._pos_x = 0.75
-                    self._mover.animate_offset = None
-                    self._mover.offset = ft.transform.Offset(self._pos_x, 0.0)
-                else:
-                    self._pos_x -= 0.06
-                    self._mover.animate_offset = self._anim
-                    self._mover.offset = ft.transform.Offset(self._pos_x, 0.0)
-                with self._ui_lock:
-                    try:
-                        if self.page is not None and not self._paused:
-                            self._mover.update()
-                    except Exception:
-                        pass
-            else:
-                if self._pos_x != 0.0:
-                    self._pos_x = 0.0
-                    self._mover.animate_offset = None
-                    self._mover.offset = ft.transform.Offset(0.0, 0.0)
-                    with self._ui_lock:
-                        try:
-                            if self.page is not None and not self._paused:
-                                self._mover.update()
-                        except Exception:
-                            pass
 
 
 def smooth_listview(controls, spacing=10):
@@ -669,8 +600,7 @@ class LottoQuantMobileApp:
         self.page.padding = 0
         self.page.spacing = 0
 
-        self._ui_lock = threading.Lock()
-        self._stop_bg = threading.Event()
+        self._disconnected = False
         self.raw_full_rows = []
         self.filtered_rows = []
         self.current_picks = []
@@ -699,25 +629,24 @@ class LottoQuantMobileApp:
         self.update_chase_table(refresh_ui=False)
         self._safe_update()
 
-        self.auto_scan_local_first()
-        threading.Thread(target=self._auto_sync_loop, daemon=True).start()
+        self._run_async(self._startup_scan_task)
+        self._run_async(self._auto_sync_coro)
 
     def _bind_lifecycle_events(self):
         try:
-            def on_lifecycle(e):
-                data_s = str(getattr(e, "data", "") or "").lower()
-                paused = any(k in data_s for k in ["pause", "inactive", "hidden", "detach"])
-                self.lbl_status.set_paused(paused)
-
-            self.page.on_app_lifecycle_state_change = on_lifecycle
-        except Exception:
-            pass
-        try:
             def on_disc(e):
-                self._stop_bg.set()
-                self.lbl_status.stop()
+                self._disconnected = True
 
             self.page.on_disconnect = on_disc
+        except Exception:
+            pass
+
+    def _run_async(self, coro_func, *args):
+        if self._disconnected or self.page is None:
+            return
+        try:
+            if hasattr(self.page, "run_task"):
+                self.page.run_task(coro_func, *args)
         except Exception:
             pass
 
@@ -742,16 +671,16 @@ class LottoQuantMobileApp:
         return self.get_saved_odds()
 
     def _safe_update(self, ctrl=None):
-        with self._ui_lock:
-            try:
-                if ctrl is not None:
-                    if getattr(ctrl, "page", None) is not None:
-                        ctrl.update()
-                        return
-                if self.page is not None:
-                    self.page.update()
-            except Exception:
-                pass
+        if self._disconnected or self.page is None:
+            return
+        try:
+            if ctrl is not None:
+                if getattr(ctrl, "page", None) is not None:
+                    ctrl.update()
+                    return
+            self.page.update()
+        except Exception:
+            pass
 
     def _dialog_dims(self, max_w=460, max_h=520, h_ratio=0.64):
         pw = self.page.width or 360
@@ -774,13 +703,10 @@ class LottoQuantMobileApp:
     def show_snack(self, msg, color=ACCENT_GREEN):
         self.lbl_status.value = f"● {msg}"
         self.lbl_status.color = color
-        with self._ui_lock:
-            try:
-                self.page.open(ft.SnackBar(content=ft.Text(msg, color="#FFFFFF", weight=ft.FontWeight.BOLD), bgcolor="#1E293B", duration=2000))
-                return
-            except Exception:
-                pass
-        self._safe_update()
+        try:
+            self.page.open(ft.SnackBar(content=ft.Text(msg, color="#FFFFFF", weight=ft.FontWeight.BOLD), bgcolor="#1E293B", duration=2000))
+        except Exception:
+            self._safe_update()
 
     def copy_text(self, text_str, tip_prefix="已复制"):
         try:
@@ -794,31 +720,28 @@ class LottoQuantMobileApp:
             self.show_snack(f"{tip_prefix} ({cnt}项) 至剪贴板！", ACCENT_CYAN)
 
     def open_dialog(self, dlg):
-        with self._ui_lock:
-            if self.active_dialog:
-                try:
-                    self.page.close(self.active_dialog)
-                except Exception:
-                    pass
-            self.active_dialog = dlg
+        if self._disconnected or self.page is None:
+            return
+        if self.active_dialog:
             try:
-                self.page.open(dlg)
+                self.page.close(self.active_dialog)
             except Exception:
                 pass
+        self.active_dialog = dlg
+        try:
+            self.page.open(dlg)
+        except Exception:
+            pass
 
     def close_dialog(self, dlg=None):
         target = dlg or self.active_dialog
         if target:
-            with self._ui_lock:
-                try:
-                    self.page.close(target)
-                except Exception:
-                    try:
-                        self.page.update()
-                    except Exception:
-                        pass
-                if target == self.active_dialog:
-                    self.active_dialog = None
+            try:
+                self.page.close(target)
+            except Exception:
+                self._safe_update()
+            if target == self.active_dialog:
+                self.active_dialog = None
 
     def _build_bottom_nav(self):
         self._nav_items_ui = []
@@ -922,7 +845,7 @@ class LottoQuantMobileApp:
             ],
         )
 
-        self.lbl_status = SmoothMarquee("● 系统就绪", size=11, weight=ft.FontWeight.BOLD, color=ACCENT_GREEN, ui_lock=self._ui_lock)
+        self.lbl_status = SmoothMarquee("● 系统就绪", size=11, weight=ft.FontWeight.BOLD, color=ACCENT_GREEN)
         self.lbl_schedule = ft.Text(LottoScheduleConfig.get_schedule_desc("am"), size=10, color=TEXT_SECONDARY, max_lines=1)
 
         top_bar = ft.Container(
@@ -957,7 +880,7 @@ class LottoQuantMobileApp:
                             self.dd_pos,
                             single_line_text("1:", size=12, weight=ft.FontWeight.BOLD, color=TEXT_SECONDARY),
                             self.tf_odds,
-                            ft.Container(content=self.lbl_status, expand=True),
+                            self.lbl_status,
                         ],
                     ),
                 ],
@@ -1610,7 +1533,7 @@ class LottoQuantMobileApp:
                 horizontal_alignment=ft.CrossAxisAlignment.STRETCH,
                 controls=[
                     ft.Text("📈 逐期四区命中与遗漏走势明细", size=14, weight=ft.FontWeight.BOLD, color=ACCENT_CYAN),
-                    ft.Text("👈 表格支持左右滑动 · 点击任意期数行可一键复制当期命中区号码（25为中心盲区）", size=10, color=ACCENT_CYAN),
+                    ft.Text("👈 表格支持左右滑动 · 漏1-3浅黄 / 4-6橘红 / >6红 · 点击行可复制号码", size=10, color=ACCENT_CYAN),
                     self.zone_timeline_holder,
                     ft.Row(
                         alignment=ft.MainAxisAlignment.SPACE_BETWEEN,
@@ -1709,8 +1632,15 @@ class LottoQuantMobileApp:
                 if not c:
                     continue
                 cur_om = zs["current_omission"]
-                om_color = ACCENT_RED if cur_om >= 5 else (ACCENT_AMBER if cur_om >= 3 else ("#60A5FA" if cur_om == 0 else ACCENT_GREEN))
-                border_hl = "#991B1B" if cur_om >= 5 else ("#92400E" if cur_om >= 3 else BORDER_COLOR)
+                if cur_om == 0:
+                    om_color = "#60A5FA"
+                elif cur_om <= 3:
+                    om_color = "#FDE68A"  # 1-3期: 浅黄
+                elif cur_om <= 6:
+                    om_color = "#FB923C"  # 4-6期: 橘红
+                else:
+                    om_color = "#EF4444"  # 6期以上: 红色
+                border_hl = "#991B1B" if cur_om > 6 else ("#9A3412" if cur_om >= 4 else BORDER_COLOR)
 
                 c["card"].border = ft.border.all(1, border_hl)
                 c["lbl_om_val"].value = f"{cur_om} 期"
@@ -1762,12 +1692,10 @@ class LottoQuantMobileApp:
             self.zone_timeline_holder.controls = [ft.Text("当前筛选条件下暂无四区走势记录。", size=12, color=TEXT_SECONDARY)]
             return
 
-        def cell(txt, w, col=TEXT_PRIMARY, bold=False, align=ft.TextAlign.CENTER, bg=None):
+        def cell(txt, w, col=TEXT_PRIMARY, bold=False, align=ft.TextAlign.CENTER):
             return ft.Container(
                 width=w,
-                bgcolor=bg,
-                border_radius=4 if bg else None,
-                padding=ft.padding.symmetric(horizontal=2, vertical=2) if bg else None,
+                alignment=ft.alignment.center,
                 content=ft.Text(
                     txt,
                     size=11,
@@ -1775,6 +1703,20 @@ class LottoQuantMobileApp:
                     color=col,
                     max_lines=1,
                     text_align=align,
+                ),
+            )
+
+        def hit_badge_cell(w=58):
+            return ft.Container(
+                width=w,
+                alignment=ft.alignment.center,
+                content=ft.Container(
+                    width=26,
+                    height=22,
+                    bgcolor="#12945E",
+                    border_radius=5,
+                    alignment=ft.alignment.center,
+                    content=ft.Text("中", size=11, weight=ft.FontWeight.BOLD, color="#FFFFFF"),
                 ),
             )
 
@@ -1805,11 +1747,16 @@ class LottoQuantMobileApp:
             zone_cells = []
             for zk in ["top", "bottom", "right", "left"]:
                 if zk in hit_set:
-                    zone_cells.append(cell("✔ 中", "#34D399", True, bg="#0B2920"))
+                    zone_cells.append(hit_badge_cell(58))
                 else:
                     om_val = oms[zk]
-                    om_col = ACCENT_RED if om_val >= 5 else (ACCENT_AMBER if om_val >= 3 else TEXT_SECONDARY)
-                    zone_cells.append(cell(f"漏 {om_val}", om_col, om_val >= 3))
+                    if om_val <= 3:
+                        om_col, om_bold = "#FDE68A", False    # 1-3期: 浅黄
+                    elif om_val <= 6:
+                        om_col, om_bold = "#FB923C", True     # 4-6期: 橘红
+                    else:
+                        om_col, om_bold = "#EF4444", True     # 6期以上: 红色
+                    zone_cells.append(cell(f"漏 {om_val}", 58, om_col, om_bold))
 
             rows_ui.append(
                 ft.Container(
@@ -1821,6 +1768,7 @@ class LottoQuantMobileApp:
                     on_click=lambda e, row_t=t: self._copy_zone_timeline_row(row_t),
                     content=ft.Row(
                         spacing=6,
+                        vertical_alignment=ft.CrossAxisAlignment.CENTER,
                         controls=[
                             cell(t["period_display"], 56, "#93C5FD", True),
                             cell(str(sp).zfill(2), 40, LottoAttrClassifier.get_color_hex(sp), True),
@@ -2132,25 +2080,30 @@ class LottoQuantMobileApp:
         )
         return self.pnl_list_view
 
-    def auto_scan_local_first(self):
+    async def _startup_scan_task(self):
         src = self.get_source_code()
         base_dir = get_storage_dir()
-        for fname in [f"{src}.html", "playwright_dump.html"]:
-            fpath = os.path.join(base_dir, fname)
-            if os.path.exists(fpath):
-                try:
-                    with open(fpath, "r", encoding="utf-8", errors="ignore") as f:
-                        recs = RealHtmlParser.parse_html_source(f.read(), src, "2026")
-                    if recs:
-                        LottoDatabase.save_records(recs)
-                        break
-                except Exception:
-                    pass
 
-        try:
-            rows = LottoDatabase.get_records(src)
-        except Exception:
-            rows = []
+        def _load_local():
+            for fname in [f"{src}.html", "playwright_dump.html"]:
+                fpath = os.path.join(base_dir, fname)
+                if os.path.exists(fpath):
+                    try:
+                        with open(fpath, "r", encoding="utf-8", errors="ignore") as f:
+                            recs = RealHtmlParser.parse_html_source(f.read(), src, "2026")
+                        if recs:
+                            LottoDatabase.save_records(recs)
+                            break
+                    except Exception:
+                        pass
+            try:
+                return LottoDatabase.get_records(src)
+            except Exception:
+                return []
+
+        rows = await asyncio.to_thread(_load_local)
+        if self._disconnected:
+            return
 
         if rows:
             self.on_full_data_received(rows)
@@ -2162,10 +2115,10 @@ class LottoQuantMobileApp:
             self.lbl_status.value = "● 本地无数据，请点右上角同步"
         self._safe_update()
 
-    def _auto_sync_loop(self):
-        while not self._stop_bg.is_set():
-            pytime.sleep(30)
-            if self._stop_bg.is_set():
+    async def _auto_sync_coro(self):
+        while not self._disconnected:
+            await asyncio.sleep(30)
+            if self._disconnected:
                 break
             try:
                 src = self.get_source_code()
@@ -2175,36 +2128,47 @@ class LottoQuantMobileApp:
                 pass
 
     def trigger_sync_crawler(self, e, silent=False):
-        if self.is_syncing:
+        if self.is_syncing or self._disconnected:
             return
         self.is_syncing = True
         self.btn_sync.disabled = True
         if not silent:
             self.lbl_status.value = "● 正在同步官网最新数据..."
             self.lbl_status.color = ACCENT_AMBER
-            self._safe_update(self.btn_sync)
+            self._safe_update()
 
         src = self.get_source_code()
 
-        def worker():
+        def _dispatch_status(s):
+            async def _apply():
+                self.lbl_status.value = f"● {s}"
+                self.lbl_status.color = ACCENT_AMBER
+                self._safe_update(self.lbl_status)
+
+            self._run_async(_apply)
+
+        async def _sync_coro():
             try:
-                rows, msg = sync_official_data(src, "2026", on_status=lambda s: self._update_status_safe(s, ACCENT_AMBER))
+                rows, msg = await asyncio.to_thread(sync_official_data, src, "2026", on_status=_dispatch_status)
+                if self._disconnected:
+                    return
                 self.is_syncing = False
                 self.btn_sync.disabled = False
                 if rows:
                     self.on_full_data_received(rows)
-                self._update_status_safe(msg, ACCENT_GREEN)
+                self.lbl_status.value = f"● {msg}"
+                self.lbl_status.color = ACCENT_GREEN
+                self._safe_update()
             except Exception as ex:
+                if self._disconnected:
+                    return
                 self.is_syncing = False
                 self.btn_sync.disabled = False
-                self._update_status_safe(f"同步异常: {ex}", ACCENT_RED)
+                self.lbl_status.value = f"● 同步异常: {ex}"
+                self.lbl_status.color = ACCENT_RED
+                self._safe_update()
 
-        threading.Thread(target=worker, daemon=True).start()
-
-    def _update_status_safe(self, text, color=ACCENT_GREEN):
-        self.lbl_status.value = f"● {text}"
-        self.lbl_status.color = color
-        self._safe_update(self.btn_sync)
+        self._run_async(_sync_coro)
 
     def _reset_empty_state_ui(self):
         self._analytics_req_id += 1
@@ -2384,43 +2348,41 @@ class LottoQuantMobileApp:
         pnl_plan = self.dd_pnl_plan.value or self.PLAN_MODE_OPTIONS[0]
         pnl_lock = bool(self.sw_pnl_lock.value)
 
-        def worker():
+        def _compute():
+            rec_all33 = AnalyticsEngine.get_all_multi_dim_metrics(rows_snap, rec_span)
+            rec_top3 = AnalyticsEngine.get_multi_dim_metrics(rows_snap, rec_span, precomputed_all33=rec_all33)
+
+            algo_statuses = []
+            for idx in [1, 2, 3, 4, 5]:
+                st = AnalyticsEngine.get_algo_live_status(
+                    rows_snap, idx, lock_head=board_lock, span_limit=board_span, use_circuit_breaker=board_cb, odds=odds
+                )
+                algo_statuses.append((idx, st))
+
+            pnl_rows = []
+            total_avail = len(rows_snap)
+            for label, span in [("单周周期 (7天)", 7), ("单月周期 (30天)", 30), ("季度周期 (90天)", 90), ("半年度周期 (180天)", 180), ("年度周期 (365天)", 365)]:
+                actual_span = min(span, total_avail)
+                if actual_span < 5:
+                    continue
+                res = AnalyticsEngine.simulate_walk_forward_backtest(
+                    rows_snap, actual_span, pnl_algo_idx, pnl_plan, pnl_lock, board_cb, odds=odds
+                )
+                pnl_rows.append((label, actual_span, res))
+            return rec_top3, rec_all33, algo_statuses, pnl_rows
+
+        async def _analytics_coro():
             try:
-                if req_id != self._analytics_req_id:
-                    return
-                rec_all33 = AnalyticsEngine.get_all_multi_dim_metrics(rows_snap, rec_span)
-                if req_id != self._analytics_req_id:
-                    return
-                rec_top3 = AnalyticsEngine.get_multi_dim_metrics(rows_snap, rec_span, precomputed_all33=rec_all33)
-
-                algo_statuses = []
-                for idx in [1, 2, 3, 4, 5]:
-                    if req_id != self._analytics_req_id:
-                        return
-                    st = AnalyticsEngine.get_algo_live_status(
-                        rows_snap, idx, lock_head=board_lock, span_limit=board_span, use_circuit_breaker=board_cb, odds=odds
-                    )
-                    algo_statuses.append((idx, st))
-
-                pnl_rows = []
-                total_avail = len(rows_snap)
-                for label, span in [("单周周期 (7天)", 7), ("单月周期 (30天)", 30), ("季度周期 (90天)", 90), ("半年度周期 (180天)", 180), ("年度周期 (365天)", 365)]:
-                    if req_id != self._analytics_req_id:
-                        return
-                    actual_span = min(span, total_avail)
-                    if actual_span < 5:
-                        continue
-                    res = AnalyticsEngine.simulate_walk_forward_backtest(
-                        rows_snap, actual_span, pnl_algo_idx, pnl_plan, pnl_lock, board_cb, odds=odds
-                    )
-                    pnl_rows.append((label, actual_span, res))
-
-                if req_id == self._analytics_req_id and not self._stop_bg.is_set():
+                rec_top3, rec_all33, algo_statuses, pnl_rows = await asyncio.to_thread(_compute)
+                if req_id == self._analytics_req_id and not self._disconnected:
                     self._render_analytics_results(rec_top3, rec_all33, algo_statuses, pnl_rows)
             except Exception as ex:
-                self._update_status_safe(f"后台运算异常: {ex}", ACCENT_RED)
+                if not self._disconnected:
+                    self.lbl_status.value = f"● 后台运算异常: {ex}"
+                    self.lbl_status.color = ACCENT_RED
+                    self._safe_update()
 
-        threading.Thread(target=worker, daemon=True).start()
+        self._run_async(_analytics_coro)
 
     def _render_analytics_results(self, rec_top3, rec_all33, algo_statuses, pnl_rows):
         if not self.raw_full_rows:
@@ -3289,28 +3251,31 @@ class LottoQuantMobileApp:
         use_cb = bool(self.sw_board_cb.value)
         cur_odds = self.get_current_odds()
 
-        def worker():
-            try:
-                if req_id != self._bt_req_id:
-                    return
-                main_res = AnalyticsEngine.simulate_walk_forward_backtest(
-                    rows_snap, period_limit, algo_idx, mode_text, lock_head, use_cb, odds=cur_odds
+        def _compute_bt():
+            main_res = AnalyticsEngine.simulate_walk_forward_backtest(
+                rows_snap, period_limit, algo_idx, mode_text, lock_head, use_cb, odds=cur_odds
+            )
+            compare_results = {}
+            for m_name in self.PLAN_MODE_OPTIONS:
+                compare_results[m_name] = (
+                    main_res
+                    if m_name == mode_text
+                    else AnalyticsEngine.simulate_walk_forward_backtest(rows_snap, period_limit, algo_idx, m_name, lock_head, use_cb, odds=cur_odds)
                 )
-                compare_results = {}
-                for m_name in self.PLAN_MODE_OPTIONS:
-                    if req_id != self._bt_req_id:
-                        return
-                    compare_results[m_name] = (
-                        main_res
-                        if m_name == mode_text
-                        else AnalyticsEngine.simulate_walk_forward_backtest(rows_snap, period_limit, algo_idx, m_name, lock_head, use_cb, odds=cur_odds)
-                    )
-                if req_id == self._bt_req_id and not self._stop_bg.is_set():
+            return main_res, compare_results
+
+        async def _bt_coro():
+            try:
+                main_res, compare_results = await asyncio.to_thread(_compute_bt)
+                if req_id == self._bt_req_id and not self._disconnected:
                     self._render_backtest_ui(main_res, compare_results, period_limit, algo_name, mode_text, lock_head, use_cb, cur_odds)
             except Exception as ex:
-                self._update_status_safe(f"回测异常: {ex}", ACCENT_RED)
+                if not self._disconnected:
+                    self.lbl_status.value = f"● 回测异常: {ex}"
+                    self.lbl_status.color = ACCENT_RED
+                    self._safe_update()
 
-        threading.Thread(target=worker, daemon=True).start()
+        self._run_async(_bt_coro)
 
     def _render_backtest_ui(self, res, compare_results, period_limit, algo_name, mode_text, lock_head, use_cb, cur_odds):
         tot_r, win_r, loss_r = res["rounds"], res["win_rounds"], res["loss_rounds"]
