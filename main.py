@@ -38,6 +38,43 @@ ACCENT_PURPLE = "#A78BFA"
 TEXT_PRIMARY = "#F1F5F9"
 TEXT_SECONDARY = "#94A3B8"
 
+# 49球特码四区划分定义（对应 7x7 号码盘 上3行 / 下3行 / 右3列 / 左3列）
+ZONE_DEFS = [
+    {
+        "key": "top",
+        "name": "一区(上)",
+        "short": "上",
+        "desc": "上3行 · 01-21",
+        "accent": "#F87171",
+        "nums": set(range(1, 22)),
+    },
+    {
+        "key": "bottom",
+        "name": "二区(下)",
+        "short": "下",
+        "desc": "下3行 · 29-49",
+        "accent": "#60A5FA",
+        "nums": set(range(29, 50)),
+    },
+    {
+        "key": "right",
+        "name": "三区(右)",
+        "short": "右",
+        "desc": "右3列 · 21码",
+        "accent": "#34D399",
+        "nums": {n for n in range(1, 50) if (n - 1) % 7 >= 4},
+    },
+    {
+        "key": "left",
+        "name": "四区(左)",
+        "short": "左",
+        "desc": "左3列 · 21码",
+        "accent": "#FBBF24",
+        "nums": {n for n in range(1, 50) if (n - 1) % 7 <= 2},
+    },
+]
+ZONE_MAP = {z["key"]: z for z in ZONE_DEFS}
+
 
 def parse_year_month(date_str):
     """安全解析开奖日期中的 (year_int, month_int, day_int, YYYY-MM-DD)"""
@@ -50,6 +87,179 @@ def parse_year_month(date_str):
         if 1 <= mo <= 12 and 1 <= d <= 31:
             return y, mo, d, f"{y:04d}-{mo:02d}-{d:02d}"
     return None, None, None, s[:10]
+
+
+class ZoneAnalyticsEngine:
+    @staticmethod
+    def get_hit_zone_keys(sp_num: int) -> list:
+        if sp_num < 1 or sp_num > 49:
+            return []
+        return [z["key"] for z in ZONE_DEFS if sp_num in z["nums"]]
+
+    @staticmethod
+    def format_zone_label(sp_num: int) -> str:
+        if sp_num < 1 or sp_num > 49:
+            return "—"
+        hits = [ZONE_MAP[k]["short"] for k in ZoneAnalyticsEngine.get_hit_zone_keys(sp_num)]
+        if not hits:
+            return "盲区(25)"
+        return " · ".join(hits)
+
+    @staticmethod
+    def analyze(raw_rows, span: str = "100") -> dict:
+        if not raw_rows:
+            return {
+                "total_db": 0,
+                "sample_count": 0,
+                "zone_stats": [],
+                "timeline": [],
+                "blind_25_cnt": 0,
+                "dual_hit_cnt": 0,
+                "insight": "暂无历史开奖数据，请点击顶部同步按钮获取开奖数据。",
+            }
+
+        chrono_rows = AnalyticsEngine.ensure_chrono(raw_rows)
+        if hasattr(chrono_rows, "iterrows"):
+            chrono_rows = [dict(r) for _, r in chrono_rows.iterrows()]
+
+        chronological = []
+        valid_z = set(ZodiacCalendarEngine.ZODIAC_ORDER)
+
+        for row in chrono_rows:
+            sp = to_int(row.get("特码", 0), 0)
+            if not (1 <= sp <= 49):
+                continue
+            period = to_int(row.get("期数", 0), 0)
+            raw_pdisp = str(row.get("期数显示", "") or "").strip()
+            period_disp = raw_pdisp if raw_pdisp else f"{str(period).zfill(3)}期"
+            raw_date = str(row.get("开奖时间", "") or "").strip()
+            _, _, _, norm_date = parse_year_month(raw_date)
+            draw_date = norm_date or raw_date[:10]
+
+            raw_zod = str(row.get("特码生肖", "") or "").strip()
+            sp_zod = raw_zod if raw_zod in valid_z else num_to_zodiac(sp, draw_date)
+
+            chronological.append({
+                "period": period,
+                "period_display": period_disp,
+                "draw_date": draw_date,
+                "sp_num": sp,
+                "sp_zod": sp_zod,
+            })
+
+        if not chronological:
+            return {
+                "total_db": 0,
+                "sample_count": 0,
+                "zone_stats": [],
+                "timeline": [],
+                "blind_25_cnt": 0,
+                "dual_hit_cnt": 0,
+                "insight": "历史数据中暂无有效特码(01-49)记录。",
+            }
+
+        cur_om = {z["key"]: 0 for z in ZONE_DEFS}
+        all_max_om = {z["key"]: 0 for z in ZONE_DEFS}
+        full_timeline = []
+
+        for row in chronological:
+            sp = row["sp_num"]
+            hit_keys = []
+            om_snap = {}
+
+            for z in ZONE_DEFS:
+                zk = z["key"]
+                if sp in z["nums"]:
+                    cur_om[zk] = 0
+                    hit_keys.append(zk)
+                else:
+                    cur_om[zk] += 1
+                    if cur_om[zk] > all_max_om[zk]:
+                        all_max_om[zk] = cur_om[zk]
+                om_snap[zk] = cur_om[zk]
+
+            full_timeline.append({
+                "period": row["period"],
+                "period_display": row["period_display"],
+                "draw_date": row["draw_date"],
+                "sp_num": sp,
+                "sp_zod": row["sp_zod"],
+                "hit_keys": hit_keys,
+                "zone_label": " · ".join(ZONE_MAP[k]["short"] for k in hit_keys) if hit_keys else "盲区(25)",
+                "omissions": om_snap,
+            })
+
+        newest_timeline = list(reversed(full_timeline))
+        if span != "all":
+            try:
+                limit_n = int(span)
+                sample_timeline = newest_timeline[:limit_n]
+            except Exception:
+                sample_timeline = newest_timeline
+        else:
+            sample_timeline = newest_timeline
+
+        sample_n = len(sample_timeline)
+        blind_25_cnt = sum(1 for t in sample_timeline if t["sp_num"] == 25)
+        dual_hit_cnt = sum(1 for t in sample_timeline if len(t["hit_keys"]) >= 2)
+
+        zone_stats = []
+        for z in ZONE_DEFS:
+            zk = z["key"]
+            cur_val = cur_om[zk]
+            hit_cnt = sum(1 for t in sample_timeline if zk in t["hit_keys"])
+            sample_max = max((t["omissions"][zk] for t in sample_timeline), default=0)
+            avg_om = round((sample_n - hit_cnt) / hit_cnt, 2) if hit_cnt > 0 else float(sample_n)
+            hit_rate = round((hit_cnt / sample_n) * 100, 1) if sample_n > 0 else 0.0
+            theory_rate = 42.9
+            diff_rate = round(hit_rate - theory_rate, 1)
+
+            if cur_val == 0:
+                status_txt, status_fg, status_bg = "上期刚出", "#60A5FA", "#172554"
+            elif cur_val >= 5 or (avg_om > 0 and cur_val >= max(4, avg_om * 2.2)):
+                status_txt, status_fg, status_bg = "高遗漏预警", "#F87171", "#450A0A"
+            elif cur_val >= 3:
+                status_txt, status_fg, status_bg = "关注回补", "#FBBF24", "#451A03"
+            else:
+                status_txt, status_fg, status_bg = "正常节奏", "#34D399", "#064E3B"
+
+            zone_stats.append({
+                "key": zk,
+                "name": z["name"],
+                "short": z["short"],
+                "desc": z["desc"],
+                "accent": z["accent"],
+                "nums": z["nums"],
+                "current_omission": cur_val,
+                "sample_max_omission": sample_max,
+                "all_max_omission": all_max_om[zk],
+                "avg_omission": avg_om,
+                "hit_count": hit_cnt,
+                "hit_rate": hit_rate,
+                "diff_rate": diff_rate,
+                "status_txt": status_txt,
+                "status_fg": status_fg,
+                "status_bg": status_bg,
+            })
+
+        coldest = max(zone_stats, key=lambda s: (s["current_omission"], -s["hit_rate"]))
+        hottest = max(zone_stats, key=lambda s: (s["hit_rate"], -s["current_omission"]))
+        insight = (
+            f"近 {sample_n} 期中（全库 {len(full_timeline)} 期），【{coldest['name']}】当前连续遗漏 {coldest['current_omission']} 期"
+            f"（样本均漏 {coldest['avg_omission']} 期 / 样本最大 {coldest['sample_max_omission']} 期 / 全库极值 {coldest['all_max_omission']} 期）；"
+            f"【{hottest['name']}】最活跃，命中率 {hottest['hit_rate']}%（理论 42.9%）。"
+            f"双区重叠开出 {dual_hit_cnt} 期，中心盲区 25 开出 {blind_25_cnt} 期。"
+        )
+
+        return {
+            "total_db": len(full_timeline),
+            "sample_count": sample_n,
+            "zone_stats": zone_stats,
+            "timeline": sample_timeline,
+            "blind_25_cnt": blind_25_cnt,
+            "dual_hit_cnt": dual_hit_cnt,
+            "insight": insight,
+        }
 
 
 def enrich_backtest_details(raw_rows, all_details, default_algo_idx=1, default_algo_name=""):
@@ -197,6 +407,34 @@ def hscroll_row(controls, spacing=8, alignment=ft.MainAxisAlignment.START):
 def labeled_box(ctrl, top=8):
     """为带浮动 label 的 Dropdown/TextField 预留顶部空间，防止顶部标签被裁切"""
     return ft.Container(padding=ft.padding.only(top=top), content=ctrl)
+
+
+def build_zone_minimap(zone_nums, accent_color):
+    """7x7 号码盘迷你分区缩略矩阵，纯组件构建兼容所有 Flet 移动端版本"""
+    z_set = set(zone_nums)
+    rows = []
+    for r in range(7):
+        cells = []
+        for c in range(7):
+            n = r * 7 + c + 1
+            if n in z_set:
+                bg = accent_color
+            elif n == 25:
+                bg = "#475569"
+            else:
+                bg = "#1E293B"
+            cells.append(ft.Container(width=4, height=4, bgcolor=bg, border_radius=1))
+        rows.append(ft.Row(spacing=1.5, controls=cells))
+    return ft.Container(
+        width=48,
+        height=48,
+        bgcolor="#090D16",
+        border=ft.border.all(1, "#283548"),
+        border_radius=6,
+        padding=4,
+        alignment=ft.alignment.center,
+        content=ft.Column(spacing=1.5, alignment=ft.MainAxisAlignment.CENTER, controls=rows),
+    )
 
 
 class SmoothMarquee(ft.Container):
@@ -413,6 +651,15 @@ class LottoQuantMobileApp:
         4: ACCENT_AMBER,
         5: "#F472B6",
     }
+    NAV_ITEMS = [
+        (ft.Icons.ANALYTICS_OUTLINED, ft.Icons.ANALYTICS, "智能选号"),
+        (ft.Icons.TRENDING_UP_OUTLINED, ft.Icons.TRENDING_UP, "追号倍投"),
+        (ft.Icons.DIAMOND_OUTLINED, ft.Icons.DIAMOND, "多维推荐"),
+        (ft.Icons.GRID_VIEW_OUTLINED, ft.Icons.GRID_VIEW, "四区监控"),
+        (ft.Icons.SHIELD_OUTLINED, ft.Icons.SHIELD, "实战看板"),
+        (ft.Icons.SMART_TOY_OUTLINED, ft.Icons.SMART_TOY, "AI回测"),
+        (ft.Icons.MONETIZATION_ON_OUTLINED, ft.Icons.MONETIZATION_ON, "周期盈利"),
+    ]
 
     def __init__(self, page: ft.Page):
         self.page = page
@@ -438,6 +685,12 @@ class LottoQuantMobileApp:
         self.active_dialog = None
         self._analytics_req_id = 0
         self._bt_req_id = 0
+
+        # 四区实时监控状态缓存
+        self._zone_cards = {}
+        self._zone_data_cache = None
+        self._zone_filtered_timeline = []
+        self._zone_page = 0
 
         LottoDatabase.init_db()
         self._last_saved_odds = self.get_saved_odds()
@@ -567,6 +820,47 @@ class LottoQuantMobileApp:
                 if target == self.active_dialog:
                     self.active_dialog = None
 
+    def _build_bottom_nav(self):
+        self._nav_items_ui = []
+        controls = []
+        for idx, (ico_off, ico_on, lbl) in enumerate(self.NAV_ITEMS):
+            is_sel = (idx == self.current_tab_idx)
+            icon_ctrl = ft.Icon(ico_on if is_sel else ico_off, size=20, color="#FFFFFF" if is_sel else TEXT_SECONDARY)
+            txt_ctrl = single_line_text(lbl, size=10, weight=ft.FontWeight.BOLD if is_sel else ft.FontWeight.W_500, color="#FFFFFF" if is_sel else TEXT_SECONDARY)
+            item_box = ft.Container(
+                width=68,
+                height=54,
+                border_radius=10,
+                bgcolor=ACCENT_BLUE if is_sel else "transparent",
+                padding=ft.padding.symmetric(horizontal=4, vertical=5),
+                ink=True,
+                on_click=lambda e, i=idx: self.switch_tab(i),
+                content=ft.Column(
+                    spacing=2,
+                    alignment=ft.MainAxisAlignment.CENTER,
+                    horizontal_alignment=ft.CrossAxisAlignment.CENTER,
+                    controls=[icon_ctrl, txt_ctrl],
+                ),
+            )
+            self._nav_items_ui.append((item_box, icon_ctrl, txt_ctrl, ico_off, ico_on))
+            controls.append(item_box)
+
+        return ft.Container(
+            bgcolor=CARD_BG,
+            border=ft.border.only(top=ft.BorderSide(1, BORDER_COLOR)),
+            padding=ft.padding.symmetric(horizontal=6, vertical=6),
+            content=ft.Row(scroll=ft.ScrollMode.AUTO, spacing=4, controls=controls),
+        )
+
+    def _refresh_nav_visuals(self):
+        for idx, (box, ico, txt, ico_off, ico_on) in enumerate(self._nav_items_ui):
+            is_sel = (idx == self.current_tab_idx)
+            box.bgcolor = ACCENT_BLUE if is_sel else "transparent"
+            ico.name = ico_on if is_sel else ico_off
+            ico.color = "#FFFFFF" if is_sel else TEXT_SECONDARY
+            txt.color = "#FFFFFF" if is_sel else TEXT_SECONDARY
+            txt.weight = ft.FontWeight.BOLD if is_sel else ft.FontWeight.W_500
+
     def build_ui(self):
         self.dd_source = ft.Dropdown(
             value="澳门彩",
@@ -673,11 +967,20 @@ class LottoQuantMobileApp:
         self.view_pool = self.build_tab_pool()
         self.view_plan = self.build_tab_plan()
         self.view_rec = self.build_tab_rec()
+        self.view_zones = self.build_tab_zones()
         self.view_live = self.build_tab_live()
         self.view_bt = self.build_tab_backtest()
         self.view_pnl = self.build_tab_pnl()
 
-        self.all_views = [self.view_pool, self.view_plan, self.view_rec, self.view_live, self.view_bt, self.view_pnl]
+        self.all_views = [
+            self.view_pool,
+            self.view_plan,
+            self.view_rec,
+            self.view_zones,
+            self.view_live,
+            self.view_bt,
+            self.view_pnl,
+        ]
 
         self.body_container = ft.Container(
             content=self.view_pool,
@@ -685,22 +988,7 @@ class LottoQuantMobileApp:
             padding=ft.padding.symmetric(horizontal=10, vertical=8),
         )
 
-        self.nav_bar = ft.NavigationBar(
-            selected_index=0,
-            bgcolor=CARD_BG,
-            indicator_color=ACCENT_BLUE,
-            height=70,
-            label_behavior=ft.NavigationBarLabelBehavior.ALWAYS_SHOW,
-            on_change=self.on_nav_changed,
-            destinations=[
-                ft.NavigationBarDestination(icon=ft.Icons.ANALYTICS_OUTLINED, selected_icon=ft.Icons.ANALYTICS, label="智能选号"),
-                ft.NavigationBarDestination(icon=ft.Icons.TRENDING_UP_OUTLINED, selected_icon=ft.Icons.TRENDING_UP, label="追号倍投"),
-                ft.NavigationBarDestination(icon=ft.Icons.DIAMOND_OUTLINED, selected_icon=ft.Icons.DIAMOND, label="多维推荐"),
-                ft.NavigationBarDestination(icon=ft.Icons.SHIELD_OUTLINED, selected_icon=ft.Icons.SHIELD, label="实战看板"),
-                ft.NavigationBarDestination(icon=ft.Icons.SMART_TOY_OUTLINED, selected_icon=ft.Icons.SMART_TOY, label="AI回测"),
-                ft.NavigationBarDestination(icon=ft.Icons.MONETIZATION_ON_OUTLINED, selected_icon=ft.Icons.MONETIZATION_ON, label="周期盈利"),
-            ],
-        )
+        self.nav_bar_box = self._build_bottom_nav()
 
         self.page.add(
             ft.SafeArea(
@@ -709,23 +997,22 @@ class LottoQuantMobileApp:
                     expand=True,
                     spacing=0,
                     horizontal_alignment=ft.CrossAxisAlignment.STRETCH,
-                    controls=[top_bar, self.body_container, self.nav_bar],
+                    controls=[top_bar, self.body_container, self.nav_bar_box],
                 ),
             )
         )
 
-    def on_nav_changed(self, e):
-        self.switch_tab(e.control.selected_index)
-
     def switch_tab(self, idx):
         self.current_tab_idx = idx
-        self.nav_bar.selected_index = idx
+        self._refresh_nav_visuals()
         self.body_container.content = self.all_views[idx]
         if idx == 1:
             self.update_chase_table(refresh_ui=False)
         elif idx == 3:
+            self.render_zone_analytics()
+        elif idx == 4:
             self.render_live_battle_board()
-        elif idx == 5:
+        elif idx == 6:
             self._sync_pnl_list_controls()
             if len(self.raw_full_rows) >= 5 and not self._pnl_result_cards:
                 self.trigger_background_analytics()
@@ -1167,6 +1454,420 @@ class LottoQuantMobileApp:
             ),
         )
 
+    def build_tab_zones(self):
+        """特码四区遗漏监控页面（7x7盘面 上3行/下3行/右3列/左3列）"""
+        self.dd_zone_span = ft.Dropdown(
+            label="统计样本",
+            value="近100期",
+            options=[ft.dropdown.Option(x) for x in ["近30期", "近50期", "近100期", "近200期", "全部历史"]],
+            width=102,
+            text_size=12,
+            bgcolor=BG_DARK,
+            border_color=BORDER_COLOR,
+            on_change=self.on_zone_filter_changed,
+        )
+        self.dd_zone_filter = ft.Dropdown(
+            label="走势筛选",
+            value="全部记录",
+            options=[ft.dropdown.Option(x) for x in [
+                "全部记录", "双区重叠", "中心盲区(25)",
+                "一区(上)命中", "二区(下)命中", "三区(右)命中", "四区(左)命中",
+            ]],
+            text_size=12,
+            bgcolor=BG_DARK,
+            border_color=BORDER_COLOR,
+            on_change=self.on_zone_filter_changed,
+        )
+        self.dd_zone_page_size = ft.Dropdown(
+            label="每页显示",
+            value="50条",
+            options=[ft.dropdown.Option(x) for x in ["50条", "100条", "全部显示"]],
+            width=96,
+            text_size=12,
+            bgcolor=BG_DARK,
+            border_color=BORDER_COLOR,
+            on_change=self.on_zone_filter_changed,
+        )
+        self.lbl_zone_odds_badge = ft.Text(
+            "21码/区 · 赔率 1:47 | 3期理论胜率 81.1% vs 平衡门槛 --",
+            size=11,
+            weight=ft.FontWeight.BOLD,
+            color="#34D399",
+        )
+        self.lbl_zone_insight = ft.Text(
+            "⏳ 等待加载历史开奖数据，同步后将自动计算特码四区遗漏态势...",
+            size=12,
+            weight=ft.FontWeight.BOLD,
+            color=ACCENT_AMBER,
+        )
+
+        ctrl_card = card_box(
+            ft.Column(
+                spacing=8,
+                horizontal_alignment=ft.CrossAxisAlignment.STRETCH,
+                controls=[
+                    ft.Row(alignment=ft.MainAxisAlignment.SPACE_BETWEEN, vertical_alignment=ft.CrossAxisAlignment.CENTER, controls=[
+                        ft.Container(content=ft.Text("🧭 特码四区遗漏监控 (每区21码 · 理论42.9%)", size=13, weight=ft.FontWeight.BOLD, color=ACCENT_CYAN), expand=True),
+                        ft.IconButton(icon=ft.Icons.REFRESH, icon_color=ACCENT_GREEN, width=34, height=34, on_click=lambda e: self.render_zone_analytics()),
+                    ]),
+                    ft.Row(spacing=6, controls=[
+                        labeled_box(self.dd_zone_span),
+                        ft.Container(content=labeled_box(self.dd_zone_filter), expand=True),
+                        labeled_box(self.dd_zone_page_size),
+                    ]),
+                    ft.Container(
+                        bgcolor=CARD_BG_ALT,
+                        border=ft.border.all(1, "#263349"),
+                        border_radius=8,
+                        padding=8,
+                        content=self.lbl_zone_odds_badge,
+                    ),
+                    ft.Container(
+                        bgcolor=CARD_BG_ALT,
+                        border=ft.border.all(1, "#263349"),
+                        border_radius=8,
+                        padding=8,
+                        content=self.lbl_zone_insight,
+                    ),
+                ],
+            )
+        )
+
+        self._zone_cards = {}
+        zone_card_list = []
+        for z_def in ZONE_DEFS:
+            zk = z_def["key"]
+            accent = z_def["accent"]
+            nums_sorted = sorted(list(z_def["nums"]))
+            nums_str = ", ".join(str(n).zfill(2) for n in nums_sorted)
+
+            lbl_om_val = ft.Text("--", size=19, weight=ft.FontWeight.W_900, color=accent)
+            lbl_status = ft.Text("待分析", size=11, weight=ft.FontWeight.BOLD, color=TEXT_SECONDARY)
+            status_box = ft.Container(bgcolor="#1E293B", border_radius=6, padding=ft.padding.symmetric(horizontal=8, vertical=3), content=lbl_status)
+            lbl_extremes = ft.Text("最大 -- / 极值 --", size=11, color=TEXT_PRIMARY)
+            lbl_avg = ft.Text("样本均漏 --", size=11, color=TEXT_SECONDARY)
+            lbl_rate = ft.Text("-- 次 · --%", size=11, color=TEXT_PRIMARY)
+            btn_copy = outline_btn("📋 复制21码", lambda e, k=zk: self.on_zone_copy_clicked(k), height=34)
+            btn_bet = action_btn("🎯 一键跟投", lambda e, k=zk: self.on_zone_bet_clicked(k), bgcolor="#12945E", height=34, expand=True)
+
+            z_card = ft.Container(
+                bgcolor=CARD_BG,
+                border=ft.border.all(1, BORDER_COLOR),
+                border_radius=12,
+                padding=12,
+                content=ft.Column(
+                    spacing=6,
+                    horizontal_alignment=ft.CrossAxisAlignment.STRETCH,
+                    controls=[
+                        ft.Row(alignment=ft.MainAxisAlignment.SPACE_BETWEEN, vertical_alignment=ft.CrossAxisAlignment.CENTER, controls=[
+                            ft.Row(spacing=8, expand=True, vertical_alignment=ft.CrossAxisAlignment.CENTER, controls=[
+                                build_zone_minimap(z_def["nums"], accent),
+                                ft.Column(spacing=2, expand=True, controls=[
+                                    ft.Text(z_def["name"], size=14, weight=ft.FontWeight.BOLD, color=TEXT_PRIMARY),
+                                    ft.Text(z_def["desc"], size=11, color=TEXT_SECONDARY),
+                                ]),
+                            ]),
+                            ft.Column(spacing=0, horizontal_alignment=ft.CrossAxisAlignment.END, controls=[
+                                lbl_om_val,
+                                ft.Text("当前遗漏", size=10, color=TEXT_SECONDARY),
+                            ]),
+                        ]),
+                        ft.Row(alignment=ft.MainAxisAlignment.SPACE_BETWEEN, vertical_alignment=ft.CrossAxisAlignment.CENTER, controls=[
+                            status_box,
+                            lbl_extremes,
+                        ]),
+                        ft.Row(alignment=ft.MainAxisAlignment.SPACE_BETWEEN, controls=[
+                            lbl_avg,
+                            lbl_rate,
+                        ]),
+                        ft.Text(f"包含: {nums_str}", size=11, color=TEXT_SECONDARY),
+                        ft.Row(spacing=8, controls=[btn_copy, btn_bet]),
+                    ],
+                ),
+            )
+            zone_card_list.append(z_card)
+            self._zone_cards[zk] = {
+                "card": z_card,
+                "accent": accent,
+                "lbl_om_val": lbl_om_val,
+                "lbl_status": lbl_status,
+                "status_box": status_box,
+                "lbl_extremes": lbl_extremes,
+                "lbl_avg": lbl_avg,
+                "lbl_rate": lbl_rate,
+                "btn_copy": btn_copy,
+                "btn_bet": btn_bet,
+            }
+
+        self.zone_timeline_holder = ft.Column(spacing=6, horizontal_alignment=ft.CrossAxisAlignment.STRETCH)
+        self.btn_zone_prev = outline_btn("◀ 上一页", lambda e: self._change_zone_page(-1), height=32, size=11, disabled=True)
+        self.lbl_zone_page = ft.Text("第 1 / 1 页 (共 0 条)", size=11, weight=ft.FontWeight.BOLD, color=TEXT_PRIMARY)
+        self.btn_zone_next = outline_btn("下一页 ▶", lambda e: self._change_zone_page(1), height=32, size=11, disabled=True)
+
+        timeline_card = card_box(
+            ft.Column(
+                spacing=8,
+                horizontal_alignment=ft.CrossAxisAlignment.STRETCH,
+                controls=[
+                    ft.Text("📈 逐期四区命中与遗漏走势明细", size=14, weight=ft.FontWeight.BOLD, color=ACCENT_CYAN),
+                    ft.Text("👈 表格支持左右滑动 · 点击任意期数行可一键复制当期命中区号码（25为中心盲区）", size=10, color=ACCENT_CYAN),
+                    self.zone_timeline_holder,
+                    ft.Row(
+                        alignment=ft.MainAxisAlignment.SPACE_BETWEEN,
+                        vertical_alignment=ft.CrossAxisAlignment.CENTER,
+                        controls=[self.btn_zone_prev, self.lbl_zone_page, self.btn_zone_next],
+                    ),
+                ],
+            )
+        )
+
+        return smooth_listview([ctrl_card] + zone_card_list + [timeline_card])
+
+    def _get_zone_span_param(self):
+        if not hasattr(self, "dd_zone_span"):
+            return "100"
+        txt = self.dd_zone_span.value or "近100期"
+        if "全部" in txt:
+            return "all"
+        m = re.search(r'\d+', txt)
+        return m.group(0) if m else "100"
+
+    def _get_zone_page_size(self, total_cnt):
+        ps_txt = self.dd_zone_page_size.value if hasattr(self, "dd_zone_page_size") else "50条"
+        if "全部" in (ps_txt or ""):
+            return max(1, total_cnt)
+        m = re.search(r'\d+', ps_txt or "50")
+        return int(m.group(0)) if m else 50
+
+    def on_zone_filter_changed(self, e=None):
+        self._zone_page = 0
+        self.render_zone_analytics()
+
+    def _change_zone_page(self, delta):
+        self._zone_page = max(0, self._zone_page + delta)
+        self._render_zone_timeline_page()
+        self._safe_update()
+
+    def _reset_zone_cards_empty(self):
+        if not self._zone_cards:
+            return
+        for z_def in ZONE_DEFS:
+            zk = z_def["key"]
+            c = self._zone_cards.get(zk)
+            if not c:
+                continue
+            c["card"].border = ft.border.all(1, BORDER_COLOR)
+            c["lbl_om_val"].value = "--"
+            c["lbl_om_val"].color = c["accent"]
+            c["lbl_status"].value = "暂无数据"
+            c["lbl_status"].color = TEXT_SECONDARY
+            c["status_box"].bgcolor = "#1E293B"
+            c["lbl_extremes"].value = "最大 -- / 极值 --"
+            c["lbl_avg"].value = "样本均漏 --"
+            c["lbl_rate"].value = "-- 次 · --%"
+            c["btn_bet"].content = single_line_text("🎯 一键跟投", size=12, weight=ft.FontWeight.BOLD, color="#FFFFFF")
+            c["btn_bet"].bgcolor = "#12945E"
+        if hasattr(self, "lbl_zone_insight"):
+            self.lbl_zone_insight.value = "暂无历史开奖数据，请先点击右上角同步按钮获取最新开奖数据。"
+        if hasattr(self, "lbl_zone_page"):
+            self.lbl_zone_page.value = "第 1 / 1 页 (共 0 条)"
+        if hasattr(self, "btn_zone_prev"):
+            self.btn_zone_prev.disabled = True
+        if hasattr(self, "btn_zone_next"):
+            self.btn_zone_next.disabled = True
+        if hasattr(self, "zone_timeline_holder"):
+            self.zone_timeline_holder.controls = [ft.Text("暂无四区走势记录", size=12, color=TEXT_SECONDARY)]
+
+    def render_zone_analytics(self):
+        if not self._zone_cards:
+            return
+        cur_odds = self.get_current_odds()
+        be_3 = AnalyticsEngine.calc_breakeven_3_rate(21, cur_odds)
+        p3_theory = 1.0 - ((1.0 - 21.0 / 49.0) ** 3)
+        if hasattr(self, "lbl_zone_odds_badge"):
+            self.lbl_zone_odds_badge.value = f"21码/区 · 赔率 1:{cur_odds} | 3期理论胜率 {p3_theory:.1%} vs 平衡门槛 {be_3:.1%}"
+
+        if not self.raw_full_rows:
+            self._zone_data_cache = None
+            self._zone_filtered_timeline = []
+            self._reset_zone_cards_empty()
+            self._safe_update()
+            return
+
+        span_param = self._get_zone_span_param()
+        zone_data = ZoneAnalyticsEngine.analyze(self.raw_full_rows, span=span_param)
+        self._zone_data_cache = zone_data
+        self.lbl_zone_insight.value = f"🧠 {zone_data['insight']}"
+
+        src = self.get_source_code()
+        if not zone_data["zone_stats"]:
+            self._reset_zone_cards_empty()
+        else:
+            for zs in zone_data["zone_stats"]:
+                zk = zs["key"]
+                c = self._zone_cards.get(zk)
+                if not c:
+                    continue
+                cur_om = zs["current_omission"]
+                om_color = ACCENT_RED if cur_om >= 5 else (ACCENT_AMBER if cur_om >= 3 else ("#60A5FA" if cur_om == 0 else ACCENT_GREEN))
+                border_hl = "#991B1B" if cur_om >= 5 else ("#92400E" if cur_om >= 3 else BORDER_COLOR)
+
+                c["card"].border = ft.border.all(1, border_hl)
+                c["lbl_om_val"].value = f"{cur_om} 期"
+                c["lbl_om_val"].color = om_color
+                c["lbl_status"].value = zs["status_txt"]
+                c["lbl_status"].color = zs["status_fg"]
+                c["status_box"].bgcolor = zs["status_bg"]
+                c["lbl_extremes"].value = f"最大 {zs['sample_max_omission']}期 / 极值 {zs['all_max_omission']}期"
+                c["lbl_avg"].value = f"样本均漏 {zs['avg_omission']} 期"
+                c["lbl_rate"].value = f"{zs['hit_count']}次 · {zs['hit_rate']}% ({zs['diff_rate']:+.1f}%)"
+
+                is_active = LottoDatabase.is_target_active(src, "特码四区", zs["name"])
+                c["btn_bet"].content = single_line_text("✔ 已跟投" if is_active else "🎯 一键跟投", size=12, weight=ft.FontWeight.BOLD, color="#FFFFFF")
+                c["btn_bet"].bgcolor = "#334155" if is_active else "#12945E"
+
+        raw_tl = zone_data.get("timeline", [])
+        f_txt = self.dd_zone_filter.value or "全部记录"
+        if f_txt == "双区重叠":
+            self._zone_filtered_timeline = [t for t in raw_tl if len(t["hit_keys"]) >= 2]
+        elif f_txt == "中心盲区(25)":
+            self._zone_filtered_timeline = [t for t in raw_tl if t["sp_num"] == 25]
+        elif f_txt == "一区(上)命中":
+            self._zone_filtered_timeline = [t for t in raw_tl if "top" in t["hit_keys"]]
+        elif f_txt == "二区(下)命中":
+            self._zone_filtered_timeline = [t for t in raw_tl if "bottom" in t["hit_keys"]]
+        elif f_txt == "三区(右)命中":
+            self._zone_filtered_timeline = [t for t in raw_tl if "right" in t["hit_keys"]]
+        elif f_txt == "四区(左)命中":
+            self._zone_filtered_timeline = [t for t in raw_tl if "left" in t["hit_keys"]]
+        else:
+            self._zone_filtered_timeline = raw_tl
+
+        self._render_zone_timeline_page()
+        self._safe_update()
+
+    def _render_zone_timeline_page(self):
+        tl = self._zone_filtered_timeline
+        total_cnt = len(tl)
+        page_size = self._get_zone_page_size(total_cnt)
+        max_page = max(0, (total_cnt - 1) // page_size) if total_cnt > 0 else 0
+        self._zone_page = min(self._zone_page, max_page)
+        slice_tl = tl[self._zone_page * page_size : (self._zone_page + 1) * page_size]
+
+        self.lbl_zone_page.value = f"第 {self._zone_page + 1} / {max_page + 1} 页 (共 {total_cnt} 条)"
+        self.btn_zone_prev.disabled = (self._zone_page <= 0)
+        self.btn_zone_next.disabled = (self._zone_page >= max_page)
+
+        if not slice_tl:
+            self.zone_timeline_holder.controls = [ft.Text("当前筛选条件下暂无四区走势记录。", size=12, color=TEXT_SECONDARY)]
+            return
+
+        def cell(txt, w, col=TEXT_PRIMARY, bold=False, align=ft.TextAlign.CENTER, bg=None):
+            return ft.Container(
+                width=w,
+                bgcolor=bg,
+                border_radius=4 if bg else None,
+                padding=ft.padding.symmetric(horizontal=2, vertical=2) if bg else None,
+                content=ft.Text(
+                    txt,
+                    size=11,
+                    weight=ft.FontWeight.BOLD if bold else ft.FontWeight.NORMAL,
+                    color=col,
+                    max_lines=1,
+                    text_align=align,
+                ),
+            )
+
+        header_row = ft.Container(
+            bgcolor="#182132",
+            border_radius=6,
+            padding=ft.padding.symmetric(horizontal=8, vertical=7),
+            content=ft.Row(spacing=6, controls=[
+                cell("期数", 56, TEXT_SECONDARY, True),
+                cell("特码", 40, TEXT_SECONDARY, True),
+                cell("所属分区", 68, TEXT_SECONDARY, True),
+                cell("一区(上)", 58, TEXT_SECONDARY, True),
+                cell("二区(下)", 58, TEXT_SECONDARY, True),
+                cell("三区(右)", 58, TEXT_SECONDARY, True),
+                cell("四区(左)", 58, TEXT_SECONDARY, True),
+                cell("生肖", 40, TEXT_SECONDARY, True),
+                cell("开奖日期", 82, TEXT_SECONDARY, True),
+            ]),
+        )
+
+        rows_ui = [header_row]
+        for t in slice_tl:
+            sp = t["sp_num"]
+            hit_set = set(t["hit_keys"])
+            oms = t["omissions"]
+            lbl_col = "#F472B6" if sp == 25 else (ACCENT_CYAN if len(hit_set) >= 2 else TEXT_PRIMARY)
+
+            zone_cells = []
+            for zk in ["top", "bottom", "right", "left"]:
+                if zk in hit_set:
+                    zone_cells.append(cell("✔ 中", "#34D399", True, bg="#0B2920"))
+                else:
+                    om_val = oms[zk]
+                    om_col = ACCENT_RED if om_val >= 5 else (ACCENT_AMBER if om_val >= 3 else TEXT_SECONDARY)
+                    zone_cells.append(cell(f"漏 {om_val}", om_col, om_val >= 3))
+
+            rows_ui.append(
+                ft.Container(
+                    bgcolor=CARD_BG_ALT,
+                    border=ft.border.all(1, BORDER_COLOR),
+                    border_radius=6,
+                    padding=ft.padding.symmetric(horizontal=8, vertical=6),
+                    ink=True,
+                    on_click=lambda e, row_t=t: self._copy_zone_timeline_row(row_t),
+                    content=ft.Row(
+                        spacing=6,
+                        controls=[
+                            cell(t["period_display"], 56, "#93C5FD", True),
+                            cell(str(sp).zfill(2), 40, LottoAttrClassifier.get_color_hex(sp), True),
+                            cell(t["zone_label"], 68, lbl_col, True),
+                            zone_cells[0],
+                            zone_cells[1],
+                            zone_cells[2],
+                            zone_cells[3],
+                            cell(t["sp_zod"] or "-", 40, TEXT_PRIMARY),
+                            cell(t["draw_date"] or "-", 82, TEXT_SECONDARY),
+                        ],
+                    ),
+                )
+            )
+
+        self.zone_timeline_holder.controls = [
+            ft.Row(
+                scroll=ft.ScrollMode.AUTO,
+                controls=[ft.Column(spacing=4, controls=rows_ui)],
+            )
+        ]
+
+    def _copy_zone_timeline_row(self, t):
+        if not t["hit_keys"]:
+            self.show_snack(f"第 {t['period_display']} 特码为 25（中心盲区），不属于任何四区。", ACCENT_AMBER)
+            return
+        codes = sorted({n for zk in t["hit_keys"] for n in ZONE_MAP[zk]["nums"]})
+        codes_str = ", ".join(str(n).zfill(2) for n in codes)
+        self.copy_text(codes_str, f"已复制第{t['period_display']}【{t['zone_label']}】号码")
+
+    def on_zone_copy_clicked(self, zone_key):
+        z_def = ZONE_MAP.get(zone_key)
+        if not z_def:
+            return
+        codes_str = ", ".join(str(n).zfill(2) for n in sorted(z_def["nums"]))
+        self.copy_text(codes_str, f"已复制{z_def['name']} 21码")
+
+    def on_zone_bet_clicked(self, zone_key):
+        z_def = ZONE_MAP.get(zone_key)
+        if not z_def:
+            return
+        if not self.raw_full_rows:
+            self.show_snack("当前暂无开奖数据，请先同步最新开奖数据！", ACCENT_AMBER)
+            return
+        target_codes = sorted(list(z_def["nums"]))
+        self.open_quick_bet_dialog("特码四区", [z_def["name"]], target_codes)
+
     def build_tab_live(self):
         self.dd_live_span = ft.Dropdown(
             value="全周期汇总",
@@ -1456,6 +2157,7 @@ class LottoQuantMobileApp:
             self.lbl_status.value = f"● 已加载 {len(rows)} 期 (最新: 第 {rows[0]['期数']} 期)"
         else:
             self.render_live_battle_board()
+            self.render_zone_analytics()
             self._sync_pnl_list_controls()
             self.lbl_status.value = "● 本地无数据，请点右上角同步"
         self._safe_update()
@@ -1516,6 +2218,9 @@ class LottoQuantMobileApp:
         self.current_all_rec_metrics = []
         self._pnl_result_cards = []
         self._last_bt_report_text = ""
+        self._zone_data_cache = None
+        self._zone_filtered_timeline = []
+        self._zone_page = 0
 
         self.history_list.controls = []
         self.omission_list.controls = []
@@ -1540,6 +2245,7 @@ class LottoQuantMobileApp:
         self.btn_smart_bet.disabled = True
 
         self._sync_pnl_list_controls()
+        self.render_zone_analytics()
         self.render_live_battle_board()
 
     def confirm_clear_db(self):
@@ -1564,6 +2270,7 @@ class LottoQuantMobileApp:
 
     def on_source_changed(self, e):
         src = self.get_source_code()
+        self._zone_page = 0
         self.lbl_schedule.value = LottoScheduleConfig.get_schedule_desc(src)
         rows = LottoDatabase.get_records(src)
         if rows:
@@ -1582,6 +2289,7 @@ class LottoQuantMobileApp:
         self._last_saved_odds = cur_odds
         LottoDatabase.set_config("global_odds", str(cur_odds))
         self.update_chase_table(refresh_ui=True)
+        self.render_zone_analytics()
         self.trigger_background_analytics()
         if len(self.raw_full_rows) >= 5:
             self.execute_advanced_backtest()
@@ -1599,6 +2307,7 @@ class LottoQuantMobileApp:
         self.on_filter_changed(None)
         self.auto_verify_live_bets(notify=False)
         self.render_live_battle_board()
+        self.render_zone_analytics()
         self.trigger_background_analytics()
         if len(self.raw_full_rows) >= 5:
             self.execute_advanced_backtest()
@@ -2006,7 +2715,8 @@ class LottoQuantMobileApp:
             "step_bets": step_bets,
         })
         self.trigger_background_analytics()
-        self.switch_tab(3)
+        self.render_zone_analytics()
+        self.switch_tab(4)
         self.show_snack("计划已加入【实战看板】！首期处于待确认状态，请确认跟投。", ACCENT_GREEN)
 
     def auto_verify_live_bets(self, notify=False):
@@ -2102,6 +2812,9 @@ class LottoQuantMobileApp:
 
                 if t_type == "生肖":
                     is_hit = (rec["zodiac"] in t_vals) or (sp_code in codes)
+                elif t_type == "特码四区":
+                    hit_zone_names = [ZONE_MAP[k]["name"] for k in ZoneAnalyticsEngine.get_hit_zone_keys(sp_code)]
+                    is_hit = any(zn in t_vals for zn in hit_zone_names) or (sp_code in codes)
                 elif t_type in ["单双", "大小", "盘面组合"]:
                     if sp_code == 49:
                         is_tie = True
@@ -2177,6 +2890,7 @@ class LottoQuantMobileApp:
                         break
 
         self.render_live_battle_board()
+        self.render_zone_analytics()
         if notify:
             self.show_snack("已完成实盘单据开奖对账验奖！", ACCENT_GREEN)
 
@@ -2519,6 +3233,7 @@ class LottoQuantMobileApp:
             self.close_dialog(dlg)
             LottoDatabase.archive_live_bet(task_id)
             self.render_live_battle_board()
+            self.render_zone_analytics()
             self.trigger_background_analytics()
             self.show_snack(f"单号 #{task_id} 已{action_name}！", ACCENT_GREEN)
 
@@ -2555,6 +3270,7 @@ class LottoQuantMobileApp:
     def delete_live_task(self, task_id):
         LottoDatabase.delete_live_bet(task_id)
         self.render_live_battle_board()
+        self.render_zone_analytics()
         self.trigger_background_analytics()
         self.show_snack(f"单号 #{task_id} 已删除", ACCENT_AMBER)
 
@@ -2771,7 +3487,8 @@ class LottoQuantMobileApp:
             })
             self.close_dialog(dlg)
             self.trigger_background_analytics()
-            self.switch_tab(3)
+            self.render_zone_analytics()
+            self.switch_tab(4)
             self.show_snack("计划已加入【实战看板】！首期待确认下注。", ACCENT_GREEN)
 
         tag_txt = f"{t_type} · {source_tag}" if source_tag else t_type
@@ -3521,6 +4238,7 @@ class LottoQuantMobileApp:
                 deleted = LottoDatabase.clear_live_bets(src)
                 self.close_dialog(confirm_dlg)
                 self.render_live_battle_board()
+                self.render_zone_analytics()
                 self.trigger_background_analytics()
                 self.show_snack(f"已清空所有实盘历史档案共 {deleted} 条！", ACCENT_AMBER)
 
@@ -3562,6 +4280,9 @@ class LottoQuantMobileApp:
                 balls.append(ft.Text("+", size=14, weight=ft.FontWeight.BOLD, color=TEXT_SECONDARY))
                 balls.append(ball_chip(sp, sp_z, size=28))
 
+                z_lbl = ZoneAnalyticsEngine.format_zone_label(sp)
+                z_col = "#F472B6" if sp == 25 else (ACCENT_CYAN if "·" in z_lbl else ACCENT_GREEN)
+
                 raw_col.controls.append(
                     ft.Container(
                         bgcolor=CARD_BG_ALT,
@@ -3572,7 +4293,10 @@ class LottoQuantMobileApp:
                             horizontal_alignment=ft.CrossAxisAlignment.STRETCH,
                             controls=[
                                 ft.Row(alignment=ft.MainAxisAlignment.SPACE_BETWEEN, controls=[
-                                    ft.Text(f"{row.get('期数显示', '')}", size=13, weight=ft.FontWeight.BOLD, color=ACCENT_CYAN),
+                                    ft.Row(spacing=6, controls=[
+                                        ft.Text(f"{row.get('期数显示', '')}", size=13, weight=ft.FontWeight.BOLD, color=ACCENT_CYAN),
+                                        pill_badge(z_lbl, z_col),
+                                    ]),
                                     ft.Text(d_date, size=11, color=TEXT_SECONDARY),
                                 ]),
                                 ft.Row(spacing=4, wrap=True, controls=balls),
